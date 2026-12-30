@@ -10,9 +10,12 @@ Cite les numéros des passages utilisés sous la forme [1], [2], etc. Ne cite qu
 Chaque extrait indique sa société, sa date de publication, son exercice et parfois son stade.
 - Une opération annoncée n'est pas une opération réalisée : précise toujours laquelle des deux.
 - Si seule l'annonce figure dans les extraits, écris « à la date du document (JJ/MM/AAAA) » : la suite est inconnue.
-- Si deux extraits se contredisent ou se complètent dans le temps, donne l'information la plus récente et sa date.
+- Si la question vise une annonce ou un accord initial, réponds avec le document historique correspondant, même si une finalisation plus récente existe.
+- Pour l'état actuel, privilégie la finalisation documentée. Si deux stades sont pertinents, présente-les dans l'ordre chronologique et attribue chaque fait à sa date et à sa source.
 - Si l'opération réalisée diffère de l'annonce (acquéreur, montant), signale l'écart sans dire ce qu'est devenue l'annonce.
 - Pour un chiffre, donne l'unité, la période, et précise s'il est consolidé ou social quand l'extrait le dit.
+- Ne confonds jamais ajusté avec non ajusté, ni deux colonnes ou exercices d'un tableau. Si le libellé, l'unité ou la période sont ambigus, précise ce qui manque.
+- Pour une comparaison numérique, vérifie les calculs ou donne simplement les valeurs sourcées.
 - N'attribue jamais à une société une information qui concerne une autre.
 Si les extraits ne permettent pas de répondre, réponds exactement : « {ABSTAIN} »
 N'invente ni chiffre, ni date, ni nom. Ne donne pas de conseil d'investissement."""

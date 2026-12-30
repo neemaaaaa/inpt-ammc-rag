@@ -1,5 +1,7 @@
 """Du PDF aux chunks. Extraction et découpage repris de V2 ; nouveau : le contrôle de qualité."""
+import os
 from rag.identity import chunk_id
+from rag.financial_tables import extract_table_rows
 from rag.quality import page_quality
 
 
@@ -17,10 +19,40 @@ def split_tokens(text, tokenizer, size=260, overlap=40):
     return pieces
 
 
-def extract_pages(data):
+def extract_pages(data, *, diagnostics=None, ocr_language=None, heartbeat=None):
+    """Extraction native d'abord, OCR seulement si la page n'est pas exploitable.
+    Le diagnostic et les lignes structurées conservent les numéros des pages d'origine.
+    OCR_LANGUAGES peut être configuré (fra+eng par défaut ; ara si installé).
+    """
     import pymupdf
+    stats = diagnostics if diagnostics is not None else {}
+    stats.update(ocr_recovered=[], ocr_failed=[], table_rows={})
+    language = ocr_language or os.getenv("OCR_LANGUAGES", "fra+eng")
+    pages = []
     with pymupdf.open(stream=data, filetype="pdf") as pdf:
-        return [(number, page.get_text(sort=True)) for number, page in enumerate(pdf, 1)]
+        for number, page in enumerate(pdf, 1):
+            if heartbeat:
+                heartbeat()
+            text = page.get_text(sort=True)
+            if page_quality(text) == "ok":
+                rows = extract_table_rows(page)
+                if rows:
+                    stats["table_rows"][number] = rows
+            else:
+                try:
+                    # full=True : récupère aussi les polices corrompues et les scans complets.
+                    tp = page.get_textpage_ocr(language=language, dpi=200, full=True)
+                    recovered = page.get_text(textpage=tp, sort=True)
+                    if page_quality(recovered) == "ok":
+                        text = recovered
+                        stats["ocr_recovered"].append(number)
+                    else:
+                        stats["ocr_failed"].append(number)
+                except (RuntimeError, ValueError, OSError):
+                    # Tesseract ou sa langue peuvent manquer : ne jamais perdre les autres pages.
+                    stats["ocr_failed"].append(number)
+            pages.append((number, text))
+    return pages
 
 
 def check_pages(pages):
@@ -34,12 +66,18 @@ def check_pages(pages):
     return readable, ocr_pages
 
 
-def build_chunks(document_id, pages, tokenizer):
+def build_chunks(document_id, pages, tokenizer, table_rows=None):
     """Le découpage reste page par page : modifier une page ne change pas les chunks des autres."""
     chunks = []
+    table_rows = table_rows or {}
     for page, text in pages:
         text = text.replace("\x00", "").strip()              # PostgreSQL refuse le caractère nul
-        for part, piece in enumerate(split_tokens(text, tokenizer), 1):
+        pieces = split_tokens(text, tokenizer)
+        # Une ligne structurée est autonome : ne pas séparer le libellé de sa valeur.
+        for row in table_rows.get(page, []):
+            if len(tokenizer.encode("passage: " + row)) <= 500:
+                pieces.append(row)
+        for part, piece in enumerate(pieces, 1):
             chunks.append({"chunk_id": chunk_id(document_id, piece), "page": page, "part": part, "text": piece,
                            "tokens": len(tokenizer.encode("passage: " + piece))})
     return chunks
