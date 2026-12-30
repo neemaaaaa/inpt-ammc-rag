@@ -23,5 +23,7 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
+      - name: Installer les langues OCR
+        run: sudo apt-get update -qq && sudo apt-get install -y tesseract-ocr tesseract-ocr-fra tesseract-ocr-eng
       - run: pip install -q -r requirements.txt -r requirements-worker.txt qdrant-client==1.20.1 pytest==8.4.2
       - run: python -m pytest -q

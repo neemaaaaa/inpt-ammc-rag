@@ -2,17 +2,14 @@
 import re
 import unicodedata
 from rag.identity import file_hash
+from rag.chronology import title_stage
 
 MAX_FILE_BYTES = 50 * 1024 * 1024        # limite de Supabase Free
 
 
 def event_stage(title):
     """Annonce ou opération réalisée ? Déduit du titre seulement quand il est explicite."""
-    if re.search(r"finalisation|réalisation définitive", title, re.I):
-        return "completed"
-    if re.search(r"projet|signature d.un accord|conclusion d.un accord|annonce", title, re.I):
-        return "announced"
-    return None
+    return title_stage(title)
 
 
 def name_key(name):
@@ -119,7 +116,46 @@ def create_job(conn, version_id):
 def queue_version(db, version_id):
     """Crée un job. Sans effet si un job est déjà en attente ; refusé par la base si réservé ou retiré."""
     with db.transaction() as conn:
+        conn.execute("select id from versions where id=%s for update", (version_id,))
         return create_job(conn, version_id)
+
+
+def retry_failed_version(db, version_id):
+    """Relance contrôlée : échec actuel uniquement, aucun doublon et aucune version obsolète."""
+    with db.transaction() as conn:
+        version = conn.execute("""select v.status, v.number, d.reserved, d.withdrawn_at,
+            (select number from versions where id=d.current_version_id) as active_number,
+            (select status from jobs where version_id=v.id order by id desc limit 1) as job_status
+            from versions v join documents d on d.id=v.document_id where v.id=%s
+            for update of v, d""", (version_id,)).fetchone()
+        if not version or version["reserved"] or version["withdrawn_at"] or version["status"] != "failed" \
+                or version["job_status"] != "failed" or (version["active_number"] or 0) > version["number"]:
+            return False
+        return create_job(conn, version_id)
+
+
+def reprocess_document(db, document_id):
+    """Nouvelle version technique du même PDF, avec l'extraction améliorée.
+    L'ancienne version reste consultable jusqu'à l'activation réussie de la nouvelle.
+    Aucune copie dans le Storage, aucune réindexation globale.
+    """
+    with db.transaction() as conn:
+        doc = conn.execute("select * from documents where id=%s for update", (document_id,)).fetchone()
+        if not doc or doc["reserved"] or doc["withdrawn_at"]:
+            return False
+        latest = conn.execute("select * from versions where document_id=%s order by number desc limit 1",
+                              (document_id,)).fetchone()
+        if not latest or latest["status"] not in ("indexed", "needs_ocr"):
+            return False
+        if conn.execute("""select 1 from jobs j join versions v on v.id=j.version_id
+                           where v.document_id=%s and j.status in ('queued','running')""",
+                        (document_id,)).fetchone():
+            return False
+        version = conn.execute("""insert into versions (document_id, number, sha256, storage_path, size_bytes,
+            acquired_at, last_modified) values (%s,%s,%s,%s,%s,%s,%s) returning id""",
+            (document_id, latest["number"] + 1, latest["sha256"], latest["storage_path"], latest["size_bytes"],
+             latest["acquired_at"], latest["last_modified"])).fetchone()
+        return create_job(conn, version["id"])
 
 
 def queue_waiting(db):

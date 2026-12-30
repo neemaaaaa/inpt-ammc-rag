@@ -76,3 +76,29 @@ select version_id, result->'seconds' as durees from jobs order by id desc limit 
 docker run -d -e POSTGRES_PASSWORD=test -p 127.0.0.1:55432:5432 postgres:17
 pip install -r requirements-local.txt && python -m pytest -q
 ```
+
+## Améliorations du TP 5 intégrées à la séance 6
+
+L'assistant conserve les modes RAG classique et Assistant intelligent, ses trois outils et les traces Langfuse.
+
+- **OCR** : PyMuPDF teste la qualité du texte natif, puis Tesseract tente les pages illisibles. Les langues français et anglais sont installées par les workflows. En local, installer Tesseract et ses données linguistiques ; `OCR_LANGUAGES=fra+eng`. La langue arabe est facultative et doit être installée avant utilisation. Les pages irrécupérables restent signalées ; aucun texte ne signifie `needs_ocr`.
+- **Tableaux** : les grilles détectées des PDF textuels donnent des passages autonomes (libellé, en-tête, unité explicite, valeur, page). L'extraction originale reste indexée. Les tableaux scannés ou complexes peuvent nécessiter une vérification manuelle ; aucune unité n'est inventée.
+- **Chronologie** : préférence pour l'annonce ou la finalisation selon la question, en s'appuyant sur les titres et métadonnées explicites de documents du même sujet. Une date d'événement n'est pas confondue avec une date de publication. Le classement reste une heuristique ; vérifier les sources.
+- **Administration > Suivi** : mesures OCR/tableaux, surveillance des jobs (état, âge, tentatives, erreur, heartbeat), dernier succès et passages consultables. Seuils facultatifs : `JOB_QUEUE_ALERT_MINUTES=15`, `JOB_RUNNING_ALERT_MINUTES=10`. La relance d'un échec ne crée pas de job actif en double. Cliquer sur « Lancer le worker » après une mise en file.
+- **Tests** : `python -m pytest -q` avec PostgreSQL de test et Tesseract. Les cas synthétiques contrôlent l'OCR et les tableaux détectés, la chronologie, les échecs et la reprise, et les valeurs **et** les citations (document, version, page).
+
+### Valider sur le corpus existant (environnement dev)
+
+La mise à jour du code ne réindexe rien automatiquement et ne modifie pas le schéma SQL.
+Pour bénéficier de la nouvelle extraction sur un document déjà indexé : Administration > Suivi > Tous >
+choisir le document, cliquer « Réextraire avec OCR et tableaux », puis « Lancer le worker ».
+Une version technique est créée à partir du même PDF, sans duplicata Storage ; l'ancienne version reste
+consultable jusqu'à la réussite du job. Réextraire uniquement les documents utiles, pour ménager le quota Pinecone.
+
+1. **OCR** : choisir un rapport comportant une page scannée (par ex. Akdital si présent), ou ajouter un PDF de démonstration avec une page image. Vérifier les compteurs OCR et la page citée.
+2. **Tableaux** : réextraire le communiqué Maroc Telecom si présent. Poser deux questions séparées sur le résultat net ajusté et non ajusté, pour la même période ; vérifier les valeurs dans le PDF.
+3. **Chronologie** : demander l'acquéreur annoncé dans l'accord initial Oumejrane, puis celui cité à la finalisation ; comparer les sources/dates.
+4. **Jobs** : ajouter un document dans dev sans lancer immédiatement le worker ; consulter son état puis lancer le worker. Ne pas provoquer une panne en production ; les tests simulent les erreurs avec des clients locaux.
+5. **Citations** : ouvrir GitHub Actions > Tests ; le scénario synthétique Fictivia vérifie 412 MDH v1 p. 2, conservation de v1 pendant l'attente, 438 MDH v2 p. 3, puis abstention après retrait.
+
+Tester ensuite les trois outils de la séance 6 (comptage, dernières publications et comparaison de sociétés) et une trace Langfuse. Les valeurs réelles dépendent du corpus.

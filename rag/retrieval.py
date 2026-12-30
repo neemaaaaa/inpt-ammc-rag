@@ -5,6 +5,8 @@ la date et la page. Un vecteur d'une ancienne version, ou d'une version en cours
 est donc ignoré même s'il est encore dans l'index."""
 import re
 from rag.tracing import observe, log_step
+from rag.chronology import chronological_rank, intent, stage
+from rag.financial_tables import adjustment_intent, prioritize_rows
 
 MAX_CANDIDATES = 200
 
@@ -77,7 +79,7 @@ class Retriever:
         while True:
             found = self.store.search(question, candidates, filters)
             active = self.active_passages([f["chunk_id"] for f in found])
-            hits = [to_hit(active[f["chunk_id"]], f["score"]) for f in found if f["chunk_id"] in active]
+            hits = [to_hit(active[f["chunk_id"]], f["score"]) for f in found if f["chunk_id"] in active and matches(active[f["chunk_id"]], filters)]
             # Trop de vecteurs inactifs dans les candidats : on élargit, sinon c'est fini.
             if len(hits) >= top_k or len(found) < candidates or candidates >= MAX_CANDIDATES:
                 log_step(metadata={"requested": candidates, "found": len(found), "active": len(hits)})
@@ -120,10 +122,19 @@ class Retriever:
     @observe("retrieve", as_type="retriever")
     def retrieve(self, question, top_k=5, mode="dense", filters=None, rerank=False, candidates=20):
         methods = {"dense": self.search_dense, "bm25": self.search_bm25, "hybrid": self.search_hybrid}
+        temporal = intent(question)
+        financial = adjustment_intent(question)
+        pool = max(top_k, 12) if temporal or financial else top_k
         if rerank and self.reranker:
-            hits = self.reranker.rerank(question, methods[mode](question, candidates, filters), top_k)
+            hits = self.reranker.rerank(question, methods[mode](question, max(candidates, pool), filters), pool)
         else:
-            hits = methods[mode](question, top_k, filters)
+            hits = methods[mode](question, pool, filters)
+        if financial:
+            hits = prioritize_rows(question, hits, top_k)
+        elif temporal:
+            hits = chronological_rank(question, hits, top_k)
+        # Le stade explicite du titre complète les métadonnées anciennes manquantes.
+        hits = [{**h, "event_stage": stage(h)} if stage(h) else h for h in hits]
         log_step(input={"question": question, "mode": mode, "top_k": top_k, "filters": filters, "rerank": rerank},
                  output=[{"doc": h["doc_id"], "location": h["location"], "score": round(h["score"], 4),
                           "extrait": h["text"][:200]} for h in hits])

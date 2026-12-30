@@ -110,3 +110,19 @@ def test_retrieval_metrics():
     assert reciprocal_rank(hits, evidence) == 0.5
     assert reciprocal_rank(hits, [{"doc_id": "a", "contains": "absent"}]) == 0
     assert recall_at_k(hits, [], 5) is None
+
+
+def test_reference_checks_value_version_page_and_citation():
+    from eval.quality import meets_reference
+    expected = {"value": "438 MDH", "doc_id": "fictivia", "version": 2, "page": 3}
+    evidence = {"doc_id": "fictivia", "version": 2, "pages": [3], "text": "EBITDA : 438 MDH."}
+    assert meets_reference("438 MDH [1].", [evidence], expected)
+    assert not meets_reference("438 MDH [1].", [{**evidence, "version": 1}], expected)
+    assert not meets_reference("438 MDH [1].", [{**evidence, "pages": [2]}], expected)
+    assert not meets_reference("438 MDH [7].", [evidence], expected)
+    assert not meets_reference("438 MDH [1] [7].", [evidence], expected)
+    assert not meets_reference("438 MDH.", [evidence], expected)
+    assert not meets_reference("412 MDH [1].", [evidence], expected)
+    assert not meets_reference("438 MDH [1].", [{**evidence, "text": "412 MDH"}], expected)
+    assert meets_reference(ABSTAIN, [], {"abstain": True})
+    assert not meets_reference("Je suppose 438 MDH.", [], {"abstain": True})

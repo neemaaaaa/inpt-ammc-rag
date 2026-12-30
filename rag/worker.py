@@ -54,6 +54,7 @@ class Worker:
         self.token_budget, self.sleep = token_budget, sleep
         self.recent = []                                  # (instant, tokens) de la dernière minute
         self.seconds = {}                                 # durée de chaque étape du job en cours
+        self.counters = {}
 
     @contextmanager
     def stage(self, name):
@@ -92,11 +93,11 @@ class Worker:
         with self.db.transaction() as conn:
             conn.execute("update jobs set status=%s, error=%s, attempts=%s, result=%s, finished_at=now() where id=%s",
                          (status, error, job["attempts"] if attempts is None else attempts,
-                          Jsonb({"seconds": self.seconds}), job["id"]))
+                          Jsonb({**self.counters, "seconds": self.seconds}), job["id"]))
             conn.execute("update versions set status=%s where id=%s", (status, job["version_id"]))
 
     def process(self, job):
-        self.seconds = {}
+        self.seconds, self.counters = {}, {}
         version = self.db.row("""select v.*, d.issuer_id, d.category, d.current_version_id, d.title, d.withdrawn_at,
                                         p.published_at, p.reporting_year,
                                         (select number from versions where id = d.current_version_id) as active_number
@@ -112,15 +113,26 @@ class Worker:
             data = self.storage.read(version["storage_path"])
             if file_hash(data) != version["sha256"]:
                 raise ValueError("Le fichier stocké ne correspond pas à son empreinte")
+        diagnostics = {}
+        last_heartbeat = time.monotonic()
+        def heartbeat():
+            nonlocal last_heartbeat
+            if time.monotonic() - last_heartbeat >= 45:
+                self.db.run("update jobs set heartbeat_at=now() where id=%s and status='running'", (job["id"],))
+                last_heartbeat = time.monotonic()
         with self.stage("extraction"):
-            pages = extract_pages(data)
+            pages = extract_pages(data, diagnostics=diagnostics, heartbeat=heartbeat)
         with self.stage("quality"):
             readable, ocr_pages = check_pages(pages)
         with self.stage("chunking"):
-            chunks = build_chunks(version["document_id"], readable, self.tokenizer)
+            chunks = build_chunks(version["document_id"], readable, self.tokenizer, diagnostics["table_rows"])
+        counters = {"pages": len(pages), "ocr_pages": len(ocr_pages), "chunks": len(chunks),
+                    "ocr_recovered": len(diagnostics["ocr_recovered"]),
+                    "ocr_failed": len(ocr_pages),
+                    "table_rows": sum(len(rows) for rows in diagnostics["table_rows"].values())}
+        self.counters = counters
         with self.stage("saving"):
             self.save_chunks(version, chunks, len(pages), ocr_pages)
-        counters = {"pages": len(pages), "ocr_pages": len(ocr_pages), "chunks": len(chunks)}
         if not chunks:                                    # aucun texte : l'ancienne version reste active
             self.db.run("update versions set status='needs_ocr' where id=%s", (version["id"],))
             self.close_job(job, counters)

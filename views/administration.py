@@ -5,6 +5,7 @@ import ui
 from rag import catalogue
 from rag.github import trigger_workflow
 from rag.worker import MAX_ATTEMPTS, month_usage
+from rag.job_monitor import health, thresholds
 
 settings = ui.load_settings()
 db = ui.database(settings)
@@ -48,10 +49,43 @@ def show_measures():
         table.append({"Document": f"{job['title'][:50]} · v{job['number']}", "État": job["status"],
                       "Total (s)": round(sum(seconds.values()), 2), **{label: seconds.get(k) for k, label in STAGES.items()},
                       "Pages": result.get("pages"), "Chunks": result.get("chunks"),
+                      "OCR récupérées": result.get("ocr_recovered"), "OCR illisibles": result.get("ocr_failed"),
+                      "Lignes tableaux": result.get("table_rows"),
                       "Envoyés": result.get("embedded"), "Tokens": result.get("tokens")})
     st.dataframe(table, hide_index=True, use_container_width=True)
     st.caption("Durées en secondes. Pinecone calcule et range les vecteurs en un seul appel : une seule mesure. "
                "Un job en échec s'arrête à l'étape fautive.")
+
+
+def show_job_health():
+    queue_limit, running_limit = thresholds()
+    jobs = db.rows("""select j.*, d.title, v.number,
+                  (select max(at) from status_history where version_id=v.id and new_status='processing'
+                   and at >= j.created_at) as started_at
+                  from jobs j join versions v on v.id=j.version_id join documents d on d.id=v.document_id
+                  order by (j.status in ('queued','running','failed')) desc, j.id desc limit 50""")
+    last = db.row("""select max(j.finished_at) as at from jobs j join versions v on v.id=j.version_id
+                     where j.status='done' and v.status in ('indexed','superseded')
+                     and coalesce((j.result->>'chunks')::int, 0)>0""")
+    active = db.row("select count(*) as n from active_passages")["n"]
+    st.caption(f"Dernière indexation réussie : {last['at'] or 'aucune'} · {active:,} passages consultables.")
+    st.caption(f"Seuils : attente {queue_limit} min · traitement / heartbeat {running_limit} min. "
+               "Les jobs en attente, en cours et échoués sont affichés en priorité (50 maximum).")
+    records = []
+    abnormal = 0
+    for job in jobs:
+        age, diagnosis = health(job, queue_minutes=queue_limit, running_minutes=running_limit)
+        abnormal += diagnosis not in ("Normal", "Échec")
+        records.append({"Job": job["id"], "Document": f"{job['title'][:65]} · v{job['number']}",
+                        "État": job["status"], "Âge / durée (min)": age,
+                        "Essais": job["attempts"], "Diagnostic": diagnosis,
+                        "Dernière erreur": job["error"] or "—"})
+    if abnormal:
+        st.warning(f"{abnormal} job(s) à surveiller ; un retard n'est pas nécessairement un échec.")
+    if records:
+        st.dataframe(records, hide_index=True, use_container_width=True)
+    else:
+        st.caption("Aucun job.")
 
 
 def show_version(row):
@@ -65,6 +99,9 @@ def show_version(row):
                                                for k, label in STAGES.items() if k in result["seconds"]))
     if row["error"]:
         st.error(f"Essai {row['attempts']}/{MAX_ATTEMPTS} : {row['error']}")
+    if "ocr_recovered" in result:
+        st.caption(f"OCR : {result['ocr_recovered']} page(s) récupérée(s), {result['ocr_failed']} illisible(s) · "
+                   f"Tableaux : {result.get('table_rows', 0)} ligne(s) structurée(s).")
     if row["ocr_pages"]:
         st.warning(f"{len(row['ocr_pages'])} page(s) sans texte exploitable : {row['ocr_pages'][:20]}")
     st.caption(f"SHA-256 {row['sha256'][:12]}… · {row['size_bytes'] / 1e6:.1f} Mo · {row['storage_path']}")
@@ -77,13 +114,23 @@ def show_version(row):
             catalogue.release_document(db, row["document_id"])
             st.rerun()
     elif row["status"] in ("failed", "stored"):
-        if st.button("Remettre en file", key=f"retry_{row['id']}"):
-            catalogue.queue_version(db, row["id"])
-            st.rerun()
+        if st.button("Relancer l'échec" if row["status"] == "failed" else "Remettre en file", key=f"retry_{row['id']}"):
+            changed = (catalogue.retry_failed_version(db, row["id"]) if row["status"] == "failed"
+                       else catalogue.queue_version(db, row["id"]))
+            if changed:
+                st.rerun()
+            st.info("Aucun nouveau job : déjà en file, état modifié ou version obsolète.")
     elif row["active"]:
         if st.button("Retirer de la recherche", key=f"withdraw_{row['id']}"):
             catalogue.withdraw_document(db, row["document_id"])
             st.rerun()
+
+    if row["latest"] and not row["reserved"] and not row["withdrawn_at"] and row["status"] in ("indexed", "needs_ocr"):
+        if st.button("Réextraire avec OCR et tableaux", key=f"reprocess_{row['id']}",
+                     help="Crée une version en file à partir du même PDF. Lance le worker ensuite."):
+            if catalogue.reprocess_document(db, row["document_id"]):
+                st.rerun()
+            st.info("Aucun nouveau job : vérifier l'état actuel du document.")
 
 
 # st.tabs exécuterait les trois sections à chaque clic. Ici, seule la section affichée s'exécute.
@@ -100,6 +147,8 @@ if section == "Suivi":
         st.caption(f"{counts['queued']} document(s) en file : ils attendent le prochain passage du worker.")
     with st.expander("Mesures des dernières indexations", icon=":material/timer:"):
         show_measures()
+    with st.expander("Surveillance de la file et des retards", icon=":material/monitoring:"):
+        show_job_health()
     labels = {"active": "À traiter ou à vérifier", "reserved": "Réservés", "withdrawn": "Retirés", "all": "Tous"}
     view = st.radio("Afficher", list(labels), format_func=labels.get, horizontal=True, label_visibility="collapsed")
     search = st.text_input("Rechercher un titre", placeholder="Ex. Managem") if view == "all" else ""
@@ -109,6 +158,7 @@ if section == "Suivi":
     # Une seule requête pour toute la liste : chaque version arrive avec son historique et son dernier job.
     rows = db.rows(f"""select v.*, d.title, d.reserved, d.withdrawn_at, d.current_version_id = v.id as active,
                               job.attempts, job.error, job.result,
+                              v.number = (select max(number) from versions where document_id=d.id) as latest,
                               (select string_agg(new_status || to_char(at, ' (HH24:MI:SS)'), ' → ' order by id)
                                from status_history where version_id = v.id) as history
                        from versions v join documents d on d.id = v.document_id
